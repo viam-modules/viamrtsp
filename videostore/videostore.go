@@ -22,6 +22,7 @@ import (
 const (
 	maxGRPCSize         = 1024 * 1024 * 32 // bytes
 	defaultFramerate    = 20               // frames per second
+	defaultMinFreeGB    = 5                // GB
 	defaultVideoBitrate = 1000000
 	defaultVideoPreset  = "ultrafast"
 )
