@@ -187,7 +187,7 @@ $(BIN_VIAMRTSP): build-ffmpeg *.go cmd/module/*.go
 	CGO_CFLAGS="$(CGO_CFLAGS)" \
 	GOOS=$(TARGET_OS) \
 	GOARCH=$(TARGET_ARCH) \
-	go build $(GO_TAGS) -ldflags="-checklinkname=0" -o $(BIN_VIAMRTSP) cmd/module/cmd.go
+	go build $(GO_TAGS) -ldflags="-checklinkname=0 -s -w" -o $(BIN_VIAMRTSP) cmd/module/cmd.go
 
 $(BIN_DISCOVERY): build-ffmpeg *.go cmd/discovery/*.go
 	CGO_LDFLAGS="$(CGO_LDFLAGS)" \
