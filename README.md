@@ -480,6 +480,7 @@ This model implements the `"rdk:service:video"` API for streaming stored video f
 | `source_name`       | string  | Optional     | Name of the upstream source to select when the camera exposes multiple (e.g. `color` or `depth` on a RealSense). When unset, the upstream must return exactly one source. |
 | `storage`           | object  | Required     | Storage configuration settings |
 | `storage.size_gb`   | integer | Required     | Maximum storage size in gigabytes |
+| `storage.min_free_gb` | integer | Optional   | Free space in gigabytes to keep on the disk that holds the video storage. When the disk has less free space than this, the oldest video is deleted even if the storage is under `size_gb`. This stops video stores that share a disk from filling it. Defaults to 5. Set to 0 to turn this off. |
 | `storage.upload_path` | string | Optional    | Path where uploaded video segments are saved |
 | `storage.storage_path` | string | Optional   | Path where video segments are stored |
 | `video`             | object  | Optional     | Video encoding configuration settings (only used when re-encoding is required) |
@@ -572,6 +573,7 @@ This model implements the [`"rdk:component:generic"` API](https://docs.viam.com/
 | `source_name`       | string  | optional     | Name of the upstream source to select when the camera exposes multiple (e.g. `color` or `depth` on a RealSense). When unset, the upstream must return exactly one source. |
 | `storage`           | object  | required     | Storage configuration settings |
 | `storage.size_gb`   | integer | required     | Maximum storage size in gigabytes |
+| `storage.min_free_gb` | integer | optional   | Free space in gigabytes to keep on the disk that holds the video storage. When the disk has less free space than this, the oldest video is deleted even if the storage is under `size_gb`. This stops video stores that share a disk from filling it. Defaults to 5. Set to 0 to turn this off. |
 | `storage.upload_path` | string | optional    | Path where uploaded video segments are saved |
 | `storage.storage_path` | string | optional   | Path where video segments are stored |
 | `video`             | object  | optional     | Video encoding configuration settings (only used when re-encoding is required) |
