@@ -53,6 +53,8 @@ type service struct {
 	vs      videostore.VideoStore
 	rsMux   *rawSegmenterMux
 	workers *utils.StoppableWorkers
+	// name of the source camera, empty when none is configured
+	cameraName string
 }
 
 // Ensure service implements video.Service at compile time.
@@ -121,7 +123,29 @@ func New(ctx context.Context, deps resource.Dependencies, conf resource.Config, 
 		rsMux:   mux,
 		workers: utils.NewBackgroundStoppableWorkers(),
 	}
+	if newConf.Camera != nil {
+		s.cameraName = *newConf.Camera
+	}
 	return s, nil
+}
+
+// Status reports whether the video store is recording, its disk usage, and the state of its
+// source camera.
+func (s *service) Status(ctx context.Context) (map[string]interface{}, error) {
+	state, err := s.vs.GetStorageState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var source *videostore.SourceState
+	if provider, ok := s.vs.(videostore.SourceStateProvider); ok {
+		sourceState := provider.SourceState()
+		// An RTP store is handed packets and does not know which camera they come from.
+		if sourceState.CameraName == "" {
+			sourceState.CameraName = s.cameraName
+		}
+		source = &sourceState
+	}
+	return vscamera.StatusResponse(state, source, time.Now()), nil
 }
 
 func (s *service) Close(_ context.Context) error {
