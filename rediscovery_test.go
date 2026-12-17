@@ -30,15 +30,14 @@ func testH264Format() *format.H264 {
 	}
 }
 
-// startMockOnHost starts a mock H264 server on host:port. Two loopback hosts (127.0.0.1 and
-// 127.0.0.2) sharing one port stand in for two cameras that match the same UPnP query, since a
-// UPNP_DISCOVER address fixes the port and discovery only supplies the host.
-func startMockOnHost(t *testing.T, host, port string, logger logging.Logger) func() {
+// startMock starts a mock H264 server on 127.0.0.1:port.
+func startMock(t *testing.T, port string, logger logging.Logger) func() {
 	t.Helper()
-	bURL, err := base.ParseURL("rtsp://" + net.JoinHostPort(host, port))
+	addr := net.JoinHostPort("127.0.0.1", port)
+	bURL, err := base.ParseURL("rtsp://" + addr)
 	test.That(t, err, test.ShouldBeNil)
 	h, closeFunc := NewMockH264ServerHandler(t, testH264Format(), bURL, logger)
-	h.S.RTSPAddress = net.JoinHostPort(host, port)
+	h.S.RTSPAddress = addr
 	test.That(t, h.S.Start(), test.ShouldBeNil)
 	return closeFunc
 }
@@ -46,7 +45,8 @@ func startMockOnHost(t *testing.T, host, port string, logger logging.Logger) fun
 func upnpDevices(hosts ...string) []viamupnp.UPNPDevice {
 	devices := make([]viamupnp.UPNPDevice, 0, len(hosts))
 	for _, h := range hosts {
-		devices = append(devices, viamupnp.UPNPDevice{Service: ssdp.Service{Location: "http://" + h + ":49152/desc.xml"}})
+		loc := "http://" + net.JoinHostPort(h, "49152") + "/desc.xml"
+		devices = append(devices, viamupnp.UPNPDevice{Service: ssdp.Service{Location: loc}})
 	}
 	return devices
 }
@@ -103,16 +103,17 @@ func TestShouldRediscover(t *testing.T) {
 }
 
 // TestUPNPConstructorSkipsUnreachableMatch covers the boot case: the first device that matches the
-// query isn't reachable, but a later one is.
+// query isn't reachable, but a later one is. The first match is ::1, where nothing listens (the
+// mock binds 127.0.0.1 only), so connecting to it fails fast whether or not the host has IPv6.
 func TestUPNPConstructorSkipsUnreachableMatch(t *testing.T) {
 	SetLibAVLogLevelFatal()
 	logger := logging.NewTestLogger(t)
 	port := mustPort(t, freeLocalTCPAddr(t))
-	defer startMockOnHost(t, "127.0.0.2", port, logger)()
+	defer startMock(t, port, logger)()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	ctx = context.WithValue(ctx, viamupnp.FindAllTestKey, upnpDevices("127.0.0.1", "127.0.0.2"))
+	ctx = context.WithValue(ctx, viamupnp.FindAllTestKey, upnpDevices("::1", "127.0.0.1"))
 
 	config := resource.NewEmptyConfig(camera.Named("flir"), ModelAgnostic)
 	config.ConvertedAttributes = &Config{Address: "rtsp://UPNP_DISCOVER:" + port + "/stream1"}
@@ -124,11 +125,13 @@ func TestUPNPConstructorSkipsUnreachableMatch(t *testing.T) {
 	rc.closeMu.RLock()
 	host := rc.u.Hostname()
 	rc.closeMu.RUnlock()
-	test.That(t, host, test.ShouldEqual, "127.0.0.2")
+	test.That(t, host, test.ShouldEqual, "127.0.0.1")
 }
 
 // TestUPNPRediscoversAfterCameraDisappears covers the field failure: the camera found at startup
-// goes away for good, and the same query now matches a different, reachable device.
+// goes away for good, and discovery now finds a different, reachable device. The two "cameras" are
+// mock servers on different loopback ports, since not every CI host has more than one loopback
+// address; the substituted discovery returns the second one's URL directly.
 func TestUPNPRediscoversAfterCameraDisappears(t *testing.T) {
 	SetLibAVLogLevelFatal()
 	logger := logging.NewTestLogger(t)
@@ -143,23 +146,26 @@ func TestUPNPRediscoversAfterCameraDisappears(t *testing.T) {
 			origMinRediscovery, origNewDiscover
 	}()
 
-	// After startup, discovery only sees the second camera, as when the first one's network drops.
+	firstPort := mustPort(t, freeLocalTCPAddr(t))
+	secondPort := mustPort(t, freeLocalTCPAddr(t))
+	secondURL, err := base.ParseURL("rtsp://" + net.JoinHostPort("127.0.0.1", secondPort) + "/stream1")
+	test.That(t, err, test.ShouldBeNil)
+
 	discoverCalls := make(chan struct{}, 100)
-	newDiscoverFunc = func(conf *Config, logger logging.Logger) func(context.Context) ([]*base.URL, error) {
-		return func(ctx context.Context) ([]*base.URL, error) {
+	newDiscoverFunc = func(*Config, logging.Logger) func(context.Context) ([]*base.URL, error) {
+		return func(context.Context) ([]*base.URL, error) {
 			discoverCalls <- struct{}{}
-			return conf.resolveAddress(context.WithValue(ctx, viamupnp.FindAllTestKey, upnpDevices("127.0.0.2")), logger)
+			return []*base.URL{secondURL}, nil
 		}
 	}
 
-	port := mustPort(t, freeLocalTCPAddr(t))
-	closeFirst := startMockOnHost(t, "127.0.0.1", port, logger)
+	closeFirst := startMock(t, firstPort, logger)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	initCtx := context.WithValue(ctx, viamupnp.FindAllTestKey, upnpDevices("127.0.0.1"))
 	config := resource.NewEmptyConfig(camera.Named("flir"), ModelAgnostic)
-	config.ConvertedAttributes = &Config{Address: "rtsp://UPNP_DISCOVER:" + port + "/stream1"}
+	config.ConvertedAttributes = &Config{Address: "rtsp://UPNP_DISCOVER:" + firstPort + "/stream1"}
 	cam, err := NewRTSPCamera(initCtx, nil, config, logger)
 	test.That(t, err, test.ShouldBeNil)
 	defer func() { test.That(t, cam.Close(context.Background()), test.ShouldBeNil) }()
@@ -168,17 +174,17 @@ func TestUPNPRediscoversAfterCameraDisappears(t *testing.T) {
 	currentHost := func() string {
 		rc.closeMu.RLock()
 		defer rc.closeMu.RUnlock()
-		return rc.u.Hostname()
+		return rc.u.Host
 	}
-	test.That(t, currentHost(), test.ShouldEqual, "127.0.0.1")
+	test.That(t, currentHost(), test.ShouldEqual, net.JoinHostPort("127.0.0.1", firstPort))
 
 	closeFirst()
-	defer startMockOnHost(t, "127.0.0.2", port, logger)()
+	defer startMock(t, secondPort, logger)()
 
-	for ctx.Err() == nil && currentHost() != "127.0.0.2" {
+	for ctx.Err() == nil && currentHost() != secondURL.Host {
 		time.Sleep(50 * time.Millisecond)
 	}
-	test.That(t, currentHost(), test.ShouldEqual, "127.0.0.2")
+	test.That(t, currentHost(), test.ShouldEqual, secondURL.Host)
 	test.That(t, len(discoverCalls), test.ShouldBeGreaterThan, 0)
 
 	// And frames flow from the new camera.
