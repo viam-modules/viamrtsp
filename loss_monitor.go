@@ -58,6 +58,13 @@ type lossMonitor struct {
 	windowsSinceWarn int
 }
 
+// setURL records the stream URL (credentials stripped) used in log messages.
+func (lm *lossMonitor) setURL(url string) {
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+	lm.url = url
+}
+
 // setConnection records the transport of a newly established connection and resets all window
 // state, since the new client's counters restart at zero.
 func (lm *lossMonitor) setConnection(transport string) {
