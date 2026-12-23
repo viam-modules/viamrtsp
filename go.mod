@@ -19,9 +19,9 @@ require (
 	github.com/viam-modules/video-store v0.0.15
 	github.com/viamrobotics/zeroconf v1.1.0
 	go.uber.org/zap v1.28.0
-	go.viam.com/rdk v1.20.0
+	go.viam.com/rdk v1.21.0
 	go.viam.com/test v1.2.5
-	go.viam.com/utils v0.17.1
+	go.viam.com/utils v0.18.0
 	golang.org/x/net v0.65.0
 )
 
@@ -242,7 +242,7 @@ require (
 	go.opentelemetry.io/proto/otlp v1.11.0 // indirect
 	go.uber.org/goleak v1.3.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
-	go.viam.com/api v0.1.622 // indirect
+	go.viam.com/api v0.1.623 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	go.yaml.in/yaml/v4 v4.0.0-rc.2 // indirect
 	go4.org/unsafe/assume-no-moving-gc v0.0.0-20230525183740-e7c30c78aeb2 // indirect
@@ -263,7 +263,7 @@ require (
 	google.golang.org/api v0.278.0 // indirect
 	google.golang.org/genproto v0.0.0-20260319201613-d00831a3d3e7 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20260921155816-b14227669459 // indirect
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20261214173527-5f09e1c32006 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20261221170044-6871568f69e5 // indirect
 	google.golang.org/grpc v1.86.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
