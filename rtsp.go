@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -63,11 +64,22 @@ const (
 	transportTCP          = "tcp"
 	transportUDP          = "udp"
 	transportUDPMulticast = "udp-multicast"
+	// upnpDiscoverHost is the placeholder host in rtsp_address that asks for UPnP discovery.
+	upnpDiscoverHost = "UPNP_DISCOVER"
+	// rediscoverAfterUnhealthyRounds is how many consecutive unhealthy reconnect rounds a
+	// UPNP_DISCOVER camera tolerates before running discovery again. The device it found may have
+	// gone away (its network dropped) or moved (new DHCP lease), and another match may now be
+	// reachable.
+	rediscoverAfterUnhealthyRounds = 3
 )
 
 var (
 	reconnectIntervalDuration = reconnectIntervalSeconds * time.Second
 	noFrameTimeout            = noFrameTimeoutSeconds * time.Second
+	// minRediscoveryInterval rate-limits UPnP discovery while a camera stays unreachable.
+	minRediscoveryInterval = 30 * time.Second
+	// discoveryTimeout bounds one UPnP discovery run.
+	discoveryTimeout = 15 * time.Second
 )
 
 var (
@@ -169,27 +181,58 @@ func (conf *Config) Validate(path string) ([]string, []string, error) {
 }
 
 func (conf *Config) parseAndFixAddress(ctx context.Context, logger logging.Logger) (*base.URL, error) {
+	candidates, err := conf.resolveAddress(ctx, logger)
+	if err != nil {
+		return nil, err
+	}
+	return candidates[0], nil
+}
+
+// newDiscoverFunc builds the rediscovery function for a UPNP_DISCOVER camera. It is a variable so
+// tests can substitute a fake network.
+var newDiscoverFunc = func(conf *Config, logger logging.Logger) func(context.Context) ([]*base.URL, error) {
+	return func(ctx context.Context) ([]*base.URL, error) {
+		return conf.resolveAddress(ctx, logger)
+	}
+}
+
+// usesUPNPDiscovery reports whether rtsp_address names UPNP_DISCOVER as its host, meaning the real
+// host is found with a UPnP query rather than fixed in config.
+func (conf *Config) usesUPNPDiscovery() bool {
+	u, err := base.ParseURL(conf.Address)
+	return err == nil && u.Hostname() == upnpDiscoverHost
+}
+
+// resolveAddress returns the URLs to try for this camera. A fixed address yields one URL. A
+// UPNP_DISCOVER address yields one URL per matching device, in discovery order, because more than
+// one device can match the query (e.g. two FLIR cameras on different networks).
+func (conf *Config) resolveAddress(ctx context.Context, logger logging.Logger) ([]*base.URL, error) {
 	u, err := base.ParseURL(conf.Address)
 	if err != nil {
 		return nil, err
 	}
 
 	// TODO: remove this & query logic
-	if u.Hostname() == "UPNP_DISCOVER" {
-		hosts, _, err := viamupnp.FindHost(ctx, logger, []viamupnp.DeviceQuery{conf.Query}, false)
-		if err != nil {
-			return nil, err
-		}
-
-		p := u.Port()
-		if p == "" {
-			u.Host = hosts[0]
-		} else {
-			u.Host = fmt.Sprintf("%s:%s", hosts[0], u.Port())
-		}
+	if u.Hostname() != upnpDiscoverHost {
+		return []*base.URL{u}, nil
 	}
 
-	return u, nil
+	hosts, _, err := viamupnp.FindHost(ctx, logger, []viamupnp.DeviceQuery{conf.Query}, false)
+	if err != nil {
+		return nil, err
+	}
+
+	candidates := make([]*base.URL, 0, len(hosts))
+	for _, host := range hosts {
+		c := u.Clone()
+		if p := u.Port(); p == "" {
+			c.Host = host
+		} else {
+			c.Host = net.JoinHostPort(host, p)
+		}
+		candidates = append(candidates, c)
+	}
+	return candidates, nil
 }
 
 type (
@@ -212,7 +255,16 @@ type rtspCamera struct {
 	resource.AlwaysRebuild
 	model resource.Model
 	gostream.VideoReader
-	u                *base.URL
+	// u is the URL currently streamed from. For a UPNP_DISCOVER address the reconnect worker may
+	// replace it with another discovered device; it is written under closeMu.
+	u *base.URL
+	// discover re-resolves the configured address into candidate URLs. It is nil unless the address
+	// uses UPNP_DISCOVER. Only the reconnect worker calls it after construction.
+	discover func(ctx context.Context) ([]*base.URL, error)
+	// unhealthyRounds counts consecutive reconnect-worker rounds with no frames. Worker-owned.
+	unhealthyRounds int
+	// lastDiscovery is when discover last ran. Worker-owned.
+	lastDiscovery    time.Time
 	lazyDecode       bool
 	iframeOnlyDecode bool
 
@@ -306,8 +358,10 @@ func (rc *rtspCamera) clientReconnectBackgroundWorker(codecInfo videoCodec) {
 			// Frames still arriving means the stream is healthy, so leave it alone even if OPTIONS
 			// would fail. Reconnecting a working stream just churns it.
 			if since := rc.timeSinceLastFrame(); since < noFrameTimeout {
+				rc.unhealthyRounds = 0
 				continue
 			}
+			rc.unhealthyRounds++
 
 			// Frames stopped. Probe OPTIONS for a better log message, then reconnect either way.
 			reason := fmt.Sprintf("no frames received in %s", noFrameTimeout)
@@ -326,6 +380,16 @@ func (rc *rtspCamera) clientReconnectBackgroundWorker(codecInfo videoCodec) {
 				}
 			}
 
+			if rc.shouldRediscover() {
+				// The device we found may be gone for good, so look again rather than retrying
+				// the same address forever.
+				rc.logger.Warnf("stream unhealthy for %d rounds, re-running UPnP discovery, reason: %s", rc.unhealthyRounds, reason)
+				if rc.rediscoverAndReconnect(codecInfo) {
+					rc.markFrameReceived()
+				}
+				continue
+			}
+
 			rc.logger.Warnf("stream unhealthy, trying to reconnect to %s, reason: %s", rc.u, reason)
 			if err := rc.reconnectClientWithFallbackTransports(codecInfo); err != nil {
 				rc.logger.Warnf("cannot reconnect to rtsp server err: %s", err.Error())
@@ -336,6 +400,72 @@ func (rc *rtspCamera) clientReconnectBackgroundWorker(codecInfo videoCodec) {
 			}
 		}
 	}, rc.activeBackgroundWorkers.Done)
+}
+
+// shouldRediscover reports whether the reconnect worker should run UPnP discovery again instead of
+// retrying the current address. It does so only for UPNP_DISCOVER cameras that have been unhealthy
+// for several rounds, and at most once per minRediscoveryInterval.
+func (rc *rtspCamera) shouldRediscover() bool {
+	return rc.discover != nil &&
+		rc.unhealthyRounds >= rediscoverAfterUnhealthyRounds &&
+		time.Since(rc.lastDiscovery) >= minRediscoveryInterval
+}
+
+// rediscoverAndReconnect runs discovery and connects to the first candidate that works. The current
+// address goes last: it just failed, and a different match is more likely to be the reachable one.
+// If no candidate connects, rc.u is left at the address it had before.
+func (rc *rtspCamera) rediscoverAndReconnect(codecInfo videoCodec) bool {
+	rc.lastDiscovery = time.Now()
+	ctx, cancel := context.WithTimeout(rc.cancelCtx, discoveryTimeout)
+	candidates, err := rc.discover(ctx)
+	cancel()
+	if err != nil {
+		rc.logger.Warnf("UPnP rediscovery found no camera, will keep retrying %s: %s", rc.u, err)
+		return false
+	}
+
+	prev := rc.u
+	for _, c := range orderCandidates(candidates, prev) {
+		if rc.cancelCtx.Err() != nil {
+			return false
+		}
+		rc.setURL(c)
+		if err := rc.reconnectClientWithFallbackTransports(codecInfo); err != nil {
+			rc.logger.Warnf("cannot connect to discovered camera %s: %s", c, err)
+			continue
+		}
+		if c.Host != prev.Host {
+			rc.logger.Infof("switched camera from %s to newly discovered %s", prev, c)
+		} else {
+			rc.logger.Infof("reconnected to rtsp server url: %s", c)
+		}
+		return true
+	}
+	rc.setURL(prev)
+	return false
+}
+
+// orderCandidates returns candidates with any whose host matches current moved to the end,
+// otherwise keeping discovery order.
+func orderCandidates(candidates []*base.URL, current *base.URL) []*base.URL {
+	ordered := make([]*base.URL, 0, len(candidates))
+	var same []*base.URL
+	for _, c := range candidates {
+		if current != nil && c.Host == current.Host {
+			same = append(same, c)
+			continue
+		}
+		ordered = append(ordered, c)
+	}
+	return append(ordered, same...)
+}
+
+// setURL changes the address that reconnectClient connects to.
+func (rc *rtspCamera) setURL(u *base.URL) {
+	rc.closeMu.Lock()
+	rc.u = u
+	rc.closeMu.Unlock()
+	rc.lossMonitor.setURL(u.CloneWithoutCredentials().String())
 }
 
 // lossMonitorBackgroundWorker periodically samples the RTSP client's cumulative RTP stats and
@@ -1206,11 +1336,12 @@ func NewRTSPCamera(ctx context.Context, deps resource.Dependencies, conf resourc
 		logger.Error(err.Error())
 		return nil, err
 	}
-	u, err := newConf.parseAndFixAddress(ctx, logger)
+	candidates, err := newConf.resolveAddress(ctx, logger)
 	if err != nil {
 		logger.Error(err.Error())
 		return nil, err
 	}
+	u := candidates[0]
 
 	var preferredTransports []*gortsplib.Transport
 	tcp := gortsplib.TransportTCP
@@ -1288,6 +1419,11 @@ func NewRTSPCamera(ctx context.Context, deps resource.Dependencies, conf resourc
 		logger:                      logger,
 		lossMonitor:                 lm,
 	}
+	if newConf.usesUPNPDiscovery() {
+		rc.discover = newDiscoverFunc(newConf, logger)
+		// Discovery ran just now; don't run it again the moment the stream first hiccups.
+		rc.lastDiscovery = time.Now()
+	}
 	codecInfo, err := modelToCodec(conf.Model)
 	if err != nil {
 		logger.Error(err.Error())
@@ -1304,7 +1440,17 @@ func NewRTSPCamera(ctx context.Context, deps resource.Dependencies, conf resourc
 	})
 	defer guard.OnFail()
 
-	err = rc.reconnectClientWithFallbackTransports(codecInfo)
+	// Several devices can match a UPnP query and not all may be reachable, so try each in turn.
+	for i, c := range candidates {
+		rc.setURL(c)
+		err = rc.reconnectClientWithFallbackTransports(codecInfo)
+		if err == nil {
+			break
+		}
+		if i < len(candidates)-1 {
+			logger.Warnf("cannot connect to %s, trying next discovered camera: %s", c, err)
+		}
+	}
 	if err != nil {
 		logger.Error(err.Error())
 		return nil, err
